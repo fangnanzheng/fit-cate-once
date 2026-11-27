@@ -1,195 +1,161 @@
-"""Shared utilities for the RP experiments."""
+"""Designs, regression models, and randomization statistics used by the runners.
+
+SADDesign encodes adoption cohorts. SequenceDesign encodes treatment paths.
+The baseline tests at the end of the file use the same scoring conventions
+as the CATE-assisted test.
+"""
 from __future__ import annotations
+
+import argparse
 from dataclasses import dataclass
-from typing import Dict, List, Literal, Optional, Sequence, Tuple, Union
+from pathlib import Path
+from typing import Sequence
+
 import numpy as np
-Assumption = Literal['static', 'lagged']
-Option = Literal['parametric', 'nonparametric']
+from sklearn.linear_model import Ridge
+from sklearn.preprocessing import PolynomialFeatures, StandardScaler
+
+
+DEFAULT_JOBS = 8  # Change this according to your device
+
+
+def dry_run_output(output_dir: Path) -> Path:
+    """Put the small run in a sibling dry_run folder."""
+    output_dir = Path(output_dir).resolve()
+    return output_dir.parent / "dry_run" / output_dir.name
+
+
+def parse_simulation_args(description, output_dir, dry_run_help, argv=None):
+    """Use the same output and worker conventions for all simulation drivers."""
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument("--output", type=Path, default=output_dir, help="Results directory")
+    parser.add_argument("--jobs", type=int,
+                        help=f"Parallel workers (default: {DEFAULT_JOBS}, or 1 for --dry-run)")
+    parser.add_argument("--dry-run", action="store_true", help=dry_run_help)
+    args = parser.parse_args(argv)
+    if args.jobs is None:
+        args.jobs = 1 if args.dry_run else DEFAULT_JOBS
+    args.output = dry_run_output(args.output) if args.dry_run else args.output.resolve()
+    return args
+
 
 @dataclass(frozen=True)
 class SADDesign:
+    """Fixed cohort sizes for T adoption periods, followed by the never-treated cohort."""
     T: int
     counts_by_time: Sequence[int]
 
     def __post_init__(self) -> None:
+        if self.T < 1:
+            raise ValueError('T must be positive')
         if len(self.counts_by_time) != self.T + 1:
-            raise ValueError('counts_by_time must have length T+1')
-        if any((c < 0 for c in self.counts_by_time)):
+            raise ValueError('counts_by_time must have length T + 1')
+        if any(int(count) != count for count in self.counts_by_time):
+            raise ValueError('counts_by_time must contain integers')
+        if any(count < 0 for count in self.counts_by_time):
             raise ValueError('counts_by_time must be nonnegative')
+        if sum(self.counts_by_time) == 0:
+            raise ValueError('the design must contain at least one unit')
 
     @property
     def N(self) -> int:
-        return int(np.sum(self.counts_by_time))
+        return int(sum(self.counts_by_time))
 
     @property
     def pi(self) -> np.ndarray:
-        out = np.zeros(self.T + 2, dtype=float)
-        out[1:self.T + 2] = np.asarray(self.counts_by_time, dtype=float) / self.N
-        return out
+        probabilities = np.zeros(self.T + 2)
+        probabilities[1:] = np.asarray(self.counts_by_time) / self.N
+        return probabilities
 
     @property
     def pi_leq(self) -> np.ndarray:
         return np.cumsum(self.pi)
 
     def sample_A(self, rng: np.random.Generator) -> np.ndarray:
-        A = np.concatenate([np.full(c, t, dtype=int) for t, c in enumerate(self.counts_by_time, start=1)])
-        rng.shuffle(A)
-        return A
+        assignments = np.concatenate([
+            np.full(count, cohort, dtype=int)
+            for cohort, count in enumerate(self.counts_by_time, start=1)
+        ])
+        rng.shuffle(assignments)
+        return assignments
 
-def shuffle_within(A: np.ndarray, idx: np.ndarray, rng: np.random.Generator) -> np.ndarray:
-    out = A.copy()
-    out[idx] = rng.permutation(out[idx])
-    return out
 
-def _perms_shuffle_subset(
-    A_obs: np.ndarray,
-    idx: np.ndarray,
-    rng: np.random.Generator,
-    n_perms: int,
-) -> np.ndarray:
-    P = np.empty((n_perms, A_obs.size), dtype=int)
-    for r in range(n_perms):
-        P[r] = shuffle_within(A_obs, idx, rng)
-    return P
+@dataclass(frozen=True)
+class SequenceDesign:
+    """Randomized paths with a fixed allocation count in each independent cycle.
 
-def _eligible_tl(
-    A_obs: np.ndarray,
-    t: int,
-    l: int,
-    T: int,
-    subgroup_idx: Optional[np.ndarray]=None,
-) -> np.ndarray:
-    if not 1 <= t <= T - l:
-        raise ValueError(f'Need 1 <= t <= T-l; got t={t}, l={l}, T={T}')
-    idx = np.where((A_obs == t) | (A_obs > t + l))[0]
-    return idx if subgroup_idx is None else np.intersect1d(idx, subgroup_idx, assume_unique=False)
-
-def perms_H0(A_obs: np.ndarray, rng: np.random.Generator, n_perms: int) -> np.ndarray:
-    P = np.empty((n_perms, A_obs.size), dtype=int)
-    for r in range(n_perms):
-        P[r] = rng.permutation(A_obs)
-    return P
-
-def perms_H_tl(
-    A_obs: np.ndarray,
-    t: int,
-    l: int,
-    T: int,
-    rng: np.random.Generator,
-    n_perms: int,
-) -> np.ndarray:
-    return _perms_shuffle_subset(A_obs, _eligible_tl(A_obs, t, l, T), rng, n_perms)
-
-def perms_H_0k(
-    A_obs: np.ndarray,
-    subgroup_idx: np.ndarray,
-    rng: np.random.Generator,
-    n_perms: int,
-) -> np.ndarray:
-    return _perms_shuffle_subset(A_obs, subgroup_idx, rng, n_perms)
-
-# h2 main-DGP constants: sparse positive responders with a small negative majority branch.
-# The responder probability is increasing in X_1, so five X_1-quintile
-# subgroups have distinct, nonnegative population ATEs from near zero to
-# clearly positive.
-MAIN_RESPONDER_PROB_SCALE = 0.08
-MAIN_POSITIVE_EFFECT = 3.5
-MAIN_NEGATIVE_EFFECT = -0.1
-MAIN_LAGGED_PROFILE = (1.0, 0.9, 0.81, 0.729, 0.6561)
-
-def _sigmoid(z: np.ndarray) -> np.ndarray:
-    z = np.asarray(z, dtype=float)
-    return 1.0 / (1.0 + np.exp(-z))
-
-def main_responder_probability(X: np.ndarray) -> np.ndarray:
-    """Rare-responder probability for the h2 main synthetic DGP."""
-    return float(MAIN_RESPONDER_PROB_SCALE) * _sigmoid(np.asarray(X[:, 0], dtype=float))
-
-def generate_covariates(N: int, rng: np.random.Generator) -> np.ndarray:
-    """Generate covariates for the h2 main synthetic experiments.
-
-    X_1,...,X_4 are iid Uniform[-2,2].  X_5 is a rare positive-responder
-    indicator with probability 0.08 sigmoid(X_1).  Units with X_5=1 have a
-    large positive CATE, while the majority branch X_5=0 has a small negative
-    CATE.  This keeps first moments small but leaves a strong second-moment
-    signal for RV/RC.
+    Row a of paths is the on/off treatment trajectory for assignment a.
+    bits[a, c] indicates the assigned arm in cycle c, q is the fraction
+    assigned arm 1, and p[t] is the marginal treatment probability at visit t.
     """
-    X = np.zeros((N, 5), dtype=float)
-    X[:, :4] = rng.uniform(-2.0, 2.0, size=(N, 4))
-    p = main_responder_probability(X)
-    X[:, 4] = rng.binomial(1, p, size=N).astype(float)
-    return X
+    name: str
+    paths: np.ndarray
+    bits: np.ndarray
+    q: float
+    p: np.ndarray
 
-def true_tau_matrix(
-    X: np.ndarray,
-    T: int,
-    assumption: Union[str, int],
-    tau_zero: bool,
+    @property
+    def cycles(self) -> int:
+        return self.bits.shape[1]
+
+
+def sample_sequence_assignments(
+    design: SequenceDesign, n: int, draws: int, rng: np.random.Generator, counts=None
 ) -> np.ndarray:
-    """True CATE matrix for the h2 main synthetic experiments.
+    """Draw path indices for all units, preserving arm counts within each cycle."""
+    if counts is None:
+        if not np.isclose(n * design.q, round(n * design.q)):
+            raise ValueError('N times the allocation fraction must be an integer')
+        counts = np.full(design.cycles, round(n * design.q), dtype=int)
+    counts = np.asarray(counts)
+    if (counts.shape != (design.cycles,) or np.any(counts < 0) or
+            np.any(counts > n) or not np.array_equal(counts, counts.astype(int))):
+        raise ValueError('Invalid per-cycle allocation counts')
+    assignments = np.zeros((draws, n), dtype=np.uint8)
+    for cycle, count in enumerate(counts.astype(int)):
+        # A path index encodes the cycle assignments from most to least significant bit.
+        bit = 1 << (design.cycles - cycle - 1)
+        selected = np.argsort(rng.random((draws, n)), axis=1)[:, :count]
+        assignments[np.arange(draws)[:, None], selected] += bit
+    return assignments
 
-    In the power setting, rare positive responders have effect +3.5 and the
-    majority branch has effect -0.10.  The resulting ATE is low because the
-    sparse positive branch is partly offset by many small negative effects,
-    while E[tau^2] remains large enough for moment-assisted RV/RC.
-    """
-    if tau_zero:
-        return np.zeros((X.shape[0], T), dtype=float)
-    base = np.where(np.asarray(X[:, 4], dtype=float) > 0.5, float(MAIN_POSITIVE_EFFECT), float(MAIN_NEGATIVE_EFFECT))
-    if assumption == 'static':
-        return base[:, None] * np.ones((X.shape[0], T), dtype=float)
-    base_profile = np.asarray(MAIN_LAGGED_PROFILE, dtype=float)
-    if T <= base_profile.size:
-        lag_profile = base_profile[:T].copy()
-    else:
-        ratio = base_profile[-1] / base_profile[-2] if base_profile.size >= 2 and base_profile[-2] != 0 else 0.72
-        extra = base_profile[-1] * (ratio ** np.arange(1, T - base_profile.size + 1, dtype=float))
-        lag_profile = np.concatenate([base_profile, extra])
-    return base[:, None] * lag_profile[None, :]
 
-def mu0_matrix(X: np.ndarray, T: int) -> np.ndarray:
-    return X.sum(axis=1, keepdims=True) * (0.7 + 0.1 * np.arange(1, T + 1))[None, :]
+def conditional_sequence_assignments(
+    design: SequenceDesign, observed, train_indices, draws: int, rng: np.random.Generator
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fix training assignments and randomize the remaining slots among held-out units."""
+    heldout = np.setdiff1d(np.arange(len(observed)), train_indices)
+    counts = design.bits[np.asarray(observed)[heldout]].sum(axis=0)
+    return heldout, sample_sequence_assignments(design, len(heldout), draws, rng, counts)
 
-def error_covariance(T: int, assumption: Union[str, int]) -> np.ndarray:
-    if assumption == 'static':
-        cov = np.zeros((T, T), dtype=float)
-        for t in range(T):
-            for u in range(T):
-                cov[t, u] = 2.0 ** (-abs(t - u))
-        return cov
-    return np.eye(T)
 
-def generate_errors(
-    N: int,
-    T: int,
-    assumption: Union[str, int],
+def permute_assignments(
+    assignments: np.ndarray,
+    indices: np.ndarray | None,
     rng: np.random.Generator,
+    n_permutations: int,
 ) -> np.ndarray:
-    return rng.multivariate_normal(np.zeros(T), error_covariance(T, assumption), size=N)
+    """Shuffle labels inside the index set, or over all units when indices is None."""
+    if indices is None:
+        indices = np.arange(assignments.size)
+    permutations = np.tile(assignments, (n_permutations, 1))
+    for row in permutations:
+        row[indices] = rng.permutation(row[indices])
+    return permutations
 
-def generate_outcomes(
-    X: np.ndarray,
-    A: np.ndarray,
-    T: int,
-    assumption: Union[str, int],
-    tau_zero: bool,
-    rng: np.random.Generator,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    mu0 = mu0_matrix(X, T)
-    tau = true_tau_matrix(X, T, assumption, tau_zero)
-    eps = generate_errors(X.shape[0], T, assumption, rng)
-    Y = mu0 + eps
-    for i, a in enumerate(A):
-        if a <= T:
-            Y[i, a - 1:] += tau[i, :T - a + 1]
-    return (Y, mu0, tau)
 
-def make_subgroups_by_quantiles(X: np.ndarray, K: int=4) -> Dict[int, np.ndarray]:
-    bins = np.concatenate(([-np.inf], np.quantile(X[:, 0], np.linspace(0, 1, K + 1)[1:-1]), [np.inf]))
-    return {k: np.where((X[:, 0] > bins[k - 1]) & (X[:, 0] <= bins[k]))[0] for k in range(1, K + 1)}
+def make_subgroups_by_quantiles(
+    X: np.ndarray, K: int
+) -> dict[int, np.ndarray]:
+    cutoffs = np.quantile(X[:, 0], np.linspace(0, 1, K + 1)[1:-1])
+    bins = np.concatenate(([-np.inf], cutoffs, [np.inf]))
+    return {
+        k: np.where((X[:, 0] > bins[k - 1]) & (X[:, 0] <= bins[k]))[0]
+        for k in range(1, K + 1)
+    }
 
-# Lighter default GBRTs for the main DGP.
-DEFAULT_GBRT_PARAMS: Dict[str, object] = {
+
+DEFAULT_GBRT_PARAMS = {
     'n_estimators': 400,
     'learning_rate': 0.05,
     'max_depth': 1,
@@ -197,492 +163,874 @@ DEFAULT_GBRT_PARAMS: Dict[str, object] = {
     'min_samples_leaf': 10,
 }
 
-def default_mu_gbrt_params(assumption: Optional[Union[str, int]]=None) -> Dict[str, object]:
-    _ = assumption
-    return dict(DEFAULT_GBRT_PARAMS)
+
+class NadarayaWatsonRegressor:
+    """Gaussian-kernel Nadaraya--Watson regression on a numeric design.
+
+    Features should be on comparable scales. ``predict_training`` uses
+    leave-one-out weights by default, avoiding interpolation of the moment
+    targets used by RV/RC when the bandwidth is small.
+    """
+
+    def __init__(
+        self,
+        bandwidth: float = 1.0,
+        *,
+        leave_one_out: bool = True,
+        batch_size: int = 512,
+    ) -> None:
+        if bandwidth <= 0:
+            raise ValueError('bandwidth must be positive')
+        if batch_size <= 0:
+            raise ValueError('batch_size must be positive')
+        self.bandwidth = float(bandwidth)
+        self.leave_one_out = bool(leave_one_out)
+        self.batch_size = int(batch_size)
+
+    def fit(self, X: np.ndarray, y: np.ndarray):
+        X = np.asarray(X, dtype=float)
+        y = np.asarray(y, dtype=float)
+        if X.ndim != 2 or y.ndim != 1 or len(X) != len(y):
+            raise ValueError('X must be 2D and y must be a matching vector')
+        if not np.isfinite(X).all() or not np.isfinite(y).all():
+            raise ValueError('Nadaraya--Watson inputs must be finite')
+        self.X_train_ = X.copy()
+        self.y_train_ = y.copy()
+        return self
+
+    def _predict(self, X: np.ndarray, *, exclude_diagonal: bool) -> np.ndarray:
+        if not hasattr(self, 'X_train_'):
+            raise ValueError('Estimator has not been fitted')
+        X = np.asarray(X, dtype=float)
+        if X.ndim != 2 or X.shape[1] != self.X_train_.shape[1]:
+            raise ValueError('X has an incompatible shape')
+        predictions = np.empty(len(X), dtype=float)
+        denominator_scale = 2 * self.bandwidth ** 2
+        for start in range(0, len(X), self.batch_size):
+            stop = min(start + self.batch_size, len(X))
+            differences = X[start:stop, None, :] - self.X_train_[None, :, :]
+            log_weights = -np.einsum(
+                'bnp,bnp->bn', differences, differences
+            ) / denominator_scale
+            if exclude_diagonal:
+                rows = np.arange(stop - start)
+                log_weights[rows, start + rows] = -np.inf
+            row_max = np.max(log_weights, axis=1, keepdims=True)
+            finite = np.isfinite(row_max[:, 0])
+            weights = np.zeros_like(log_weights)
+            weights[finite] = np.exp(
+                log_weights[finite] - row_max[finite]
+            )
+            totals = weights.sum(axis=1)
+            valid = totals > 0
+            block = np.full(stop - start, self.y_train_.mean())
+            block[valid] = (
+                weights[valid] @ self.y_train_ / totals[valid]
+            )
+            predictions[start:stop] = block
+        return predictions
+
+    def predict(self, X: np.ndarray) -> np.ndarray:
+        return self._predict(X, exclude_diagonal=False)
+
+    def predict_training(self, X: np.ndarray) -> np.ndarray:
+        X = np.asarray(X, dtype=float)
+        is_training_design = (
+            X.shape == self.X_train_.shape
+            and np.array_equal(X, self.X_train_)
+        )
+        return self._predict(
+            X,
+            exclude_diagonal=self.leave_one_out and is_training_design,
+        )
+
 
 def make_regressor(
     *,
-    degree: int=1,
-    ridge_alpha: float=0.001,
-    option: str='parametric',
-    nonparametric_kind: str='gbrt',
-    random_state: Optional[int]=12345,
-    gbrt_params: Optional[Dict[str, object]]=None,
+    degree: int = 1,
+    ridge_alpha: float = 0.001,
+    option: str = 'parametric',
+    random_state: int | None = 12345,
+    gbrt_params: dict | None = None,
+    learner: str | None = None,
+    learner_params: dict | None = None,
 ):
+    """Construct a nuisance regressor. The defaults are polynomial ridge or boosted trees."""
     if option == 'parametric':
-        from sklearn.linear_model import Ridge
-        from sklearn.pipeline import Pipeline
-        from sklearn.preprocessing import PolynomialFeatures, StandardScaler
-        return Pipeline([('poly', PolynomialFeatures(degree=degree, include_bias=False)),
-                         ('scaler', StandardScaler()),
-                         ('ridge', Ridge(alpha=ridge_alpha, fit_intercept=True))])
-    kind = str(nonparametric_kind).strip().lower()
-    if kind in {'gbrt', 'boosting', 'histgb', 'histgradientboosting'}:
+        from sklearn.pipeline import make_pipeline
+
+        return make_pipeline(
+            PolynomialFeatures(degree=degree, include_bias=False),
+            StandardScaler(),
+            Ridge(alpha=ridge_alpha),
+        )
+    if option != 'nonparametric':
+        raise ValueError(f'Unknown regression option: {option}')
+    learner = (learner or 'gbrt').lower().replace('-', '_')
+    if learner in {'constant', 'dummy', 'dummy_mean', 'mean'}:
+        from sklearn.dummy import DummyRegressor
+
+        params = {'strategy': 'mean', **(learner_params or {})}
+        return DummyRegressor(**params)
+    if learner in {'nw', 'nadaraya_watson'}:
+        return NadarayaWatsonRegressor(**(learner_params or {}))
+    if learner in {'gbrt', 'gradient_boosting'}:
         from sklearn.ensemble import GradientBoostingRegressor
-        params = {**DEFAULT_GBRT_PARAMS, **(gbrt_params or {})}
-        params.setdefault('random_state', random_state)
-        return GradientBoostingRegressor(**params)
-    if kind in {'decision_tree', 'decisiontree', 'tree', 'cart'}:
-        from sklearn.tree import DecisionTreeRegressor
-        params = dict(gbrt_params or {})
-        params.setdefault('random_state', random_state)
-        return DecisionTreeRegressor(**params)
-    raise ValueError(f'Unknown nonparametric_kind={nonparametric_kind!r}. Supported kinds are gradient boosting and decision tree.')
+
+        model_class = GradientBoostingRegressor
+        defaults = {**DEFAULT_GBRT_PARAMS, **(gbrt_params or {})}
+    elif learner in {'hist_gbrt', 'hist_gradient_boosting'}:
+        from sklearn.ensemble import HistGradientBoostingRegressor
+
+        model_class = HistGradientBoostingRegressor
+        defaults = dict(max_iter=200, learning_rate=.05, max_leaf_nodes=15,
+                        min_samples_leaf=10, l2_regularization=1.)
+    elif learner in {'random_forest', 'rf', 'extra_trees', 'et'}:
+        from sklearn.ensemble import ExtraTreesRegressor, RandomForestRegressor
+
+        model_class = RandomForestRegressor if learner in {'random_forest', 'rf'} else ExtraTreesRegressor
+        defaults = dict(n_estimators=200, min_samples_leaf=10, max_features=1., n_jobs=1)
+    elif learner in {'lightgbm', 'lgbm'}:
+        from lightgbm import LGBMRegressor
+
+        model_class = LGBMRegressor
+        defaults = dict(n_estimators=200, learning_rate=.03, num_leaves=15, min_child_samples=10,
+                        reg_lambda=1., verbosity=-1, n_jobs=1, deterministic=True, force_col_wise=True)
+    elif learner in {'xgboost', 'xgb'}:
+        from xgboost import XGBRegressor
+
+        model_class = XGBRegressor
+        defaults = dict(n_estimators=200, learning_rate=.03, max_depth=2, min_child_weight=5,
+                        subsample=.8, colsample_bytree=.8, reg_lambda=1., objective='reg:squarederror',
+                        tree_method='hist', n_jobs=1)
+    else:
+        raise ValueError(f'Unknown nonparametric learner: {learner}')
+    params = {**defaults, **(learner_params or {})}
+    params.setdefault('random_state', random_state)
+    return model_class(**params)
+
 
 def fit_mu_models(
     X: np.ndarray,
     Y: np.ndarray,
-    degree: int=1,
-    ridge_alpha: float=0.001,
+    degree: int = 1,
+    ridge_alpha: float = 0.001,
     *,
-    option: str='parametric',
-    nonparametric_kind: str='gbrt',
-    random_state: Optional[int]=12345,
-    gbrt_params: Optional[Dict[str, object]]=None,
-    assumption: Optional[Union[str, int]]=None,
-) -> List:
-    mu_gbrt_params = gbrt_params
-    if option == 'nonparametric' and mu_gbrt_params is None:
-        mu_gbrt_params = default_mu_gbrt_params(assumption)
+    option: str = 'parametric',
+    random_state: int | None = 12345,
+    gbrt_params: dict | None = None,
+    learner: str | None = None,
+    learner_params: dict | None = None,
+) -> list:
+    """Fit one outcome mean per visit, with a separate random seed for each visit."""
     models = []
     for t in range(Y.shape[1]):
-        rs = None if random_state is None else int(random_state) + t
-        m = make_regressor(
+        model = make_regressor(
             degree=degree,
             ridge_alpha=ridge_alpha,
             option=option,
-            nonparametric_kind=nonparametric_kind,
-            random_state=rs,
-            gbrt_params=mu_gbrt_params,
+            random_state=None if random_state is None else random_state + t,
+            gbrt_params=gbrt_params,
+            learner=learner,
+            learner_params=learner_params,
         )
-        m.fit(X, Y[:, t])
-        models.append(m)
+        model.fit(X, Y[:, t])
+        models.append(model)
     return models
 
-def predict_mu(models: List, X: np.ndarray) -> np.ndarray:
-    return np.column_stack([m.predict(X) for m in models]) if models else np.empty((X.shape[0], 0), dtype=float)
 
-class FixedPredictionRegressor:
-    """Regressor-like wrapper that returns a pre-tabulated prediction vector.
+def predict_mu(models: list, X: np.ndarray) -> np.ndarray:
+    return np.column_stack([
+        (
+            model.predict_training(X)
+            if hasattr(model, 'predict_training')
+            else model.predict(X)
+        )
+        for model in models
+    ])
 
-    This is used for oracle nuisance experiments in the simulator. It supports
-    prediction on the original X or on exact row subsets of that X.
+
+def feature_matrix(X, *, n_features=None, min_rows=0):
+    """Check that covariates form a finite matrix of the expected dimensions."""
+    X = np.asarray(X, dtype=float)
+    if X.ndim != 2 or X.shape[1] == 0 or X.shape[0] < min_rows:
+        raise ValueError(f'X must be a two-dimensional array with at least {min_rows} rows')
+    if n_features is not None and X.shape[1] != n_features:
+        raise ValueError('Prediction X has the wrong number of features')
+    if not np.isfinite(X).all():
+        raise ValueError('X must be finite')
+    return X
+
+
+@dataclass
+class StableMean:
+    """Standardized polynomial Ridge with training-X-only EDF control.
+
+    ``alpha_ = inf`` denotes the exact intercept-only limit when n=3.
+    The intercept counts as one degree of freedom. No outcome-dependent
+    tuning or evaluation-data standardization is performed.
     """
+    polynomial_: PolynomialFeatures
+    scaler_: StandardScaler
+    ridge_: Ridge | None
+    intercept_: float
+    alpha_: float
+    edf_: float
+    n_features_in_: int
 
-    def __init__(self, X_ref: np.ndarray, y_ref: np.ndarray):
-        self.X_ref = np.asarray(X_ref, dtype=float)
-        self.y_ref = np.asarray(y_ref, dtype=float).reshape(-1)
-        if self.X_ref.ndim != 2 or self.y_ref.shape[0] != self.X_ref.shape[0]:
-            raise ValueError('X_ref and y_ref must have compatible shapes')
-        self._lookup = {np.ascontiguousarray(self.X_ref[i]).tobytes(): i for i in range(self.X_ref.shape[0])}
+    def predict(self, X):
+        X = feature_matrix(X, n_features=self.n_features_in_)
+        if len(X) == 0:
+            return np.empty(0, dtype=float)
+        if self.ridge_ is None:
+            prediction = np.full(len(X), self.intercept_)
+        else:
+            features = self.scaler_.transform(self.polynomial_.transform(X))
+            if not np.isfinite(features).all():
+                raise ValueError('Polynomial prediction features must be finite')
+            prediction = np.asarray(self.ridge_.predict(features), dtype=float)
+        if prediction.shape != (len(X),) or not np.isfinite(prediction).all():
+            raise ValueError('Mean predictions must be finite and one-dimensional')
+        return prediction
 
-    def predict(self, X: np.ndarray) -> np.ndarray:
-        X = np.asarray(X, dtype=float)
-        if X.ndim != 2 or X.shape[1] != self.X_ref.shape[1]:
-            raise ValueError('X must have the same number of columns as X_ref')
-        out = np.empty(X.shape[0], dtype=float)
-        for i in range(X.shape[0]):
-            key = np.ascontiguousarray(X[i]).tobytes()
-            if key not in self._lookup:
-                raise ValueError('FixedPredictionRegressor only supports exact rows from the original X')
-            out[i] = self.y_ref[self._lookup[key]]
-        return out
 
-def wrap_fixed_mu_models(X: np.ndarray, mu_hat: np.ndarray) -> List[FixedPredictionRegressor]:
-    mu_hat = np.asarray(mu_hat, dtype=float)
-    if mu_hat.ndim != 2 or mu_hat.shape[0] != X.shape[0]:
-        raise ValueError('mu_hat must have shape (N, T)')
-    return [FixedPredictionRegressor(X, mu_hat[:, t]) for t in range(mu_hat.shape[1])]
+def fit_stable_mean(X, y, degree=3):
+    """Fit a mean with EDF <= min(10, n/3), including its intercept.
 
-def true_observed_mean_matrix(
-    mu0_true: np.ndarray,
-    tau_true: np.ndarray,
-    design: SADDesign,
+    Alpha is at least .001 and otherwise is found by deterministic bisection
+    of the training-X spectrum. Standardization and alpha selection use X
+    only. Three rows imply the exact intercept-only limit (EDF=1).
+    """
+    X = feature_matrix(X, min_rows=3)
+    y = np.asarray(y, dtype=float)
+    if y.shape != (len(X),) or not np.isfinite(y).all():
+        raise ValueError('y must be a finite vector aligned with training X')
+    if isinstance(degree, bool) or int(degree) != degree or degree < 1:
+        raise ValueError('degree must be a positive integer')
+    polynomial = PolynomialFeatures(degree=int(degree), include_bias=False)
+    expanded = polynomial.fit_transform(X)
+    if not np.isfinite(expanded).all():
+        raise ValueError('Polynomial training features must be finite')
+    scaler = StandardScaler()
+    standardized = scaler.fit_transform(expanded)
+    centered = standardized - standardized.mean(axis=0)
+    squares = np.linalg.svd(centered, compute_uv=False)**2
+    if not np.isfinite(squares).all():
+        raise ValueError('Training feature spectrum must be finite')
+    cap = min(10., len(X)/3.)
+    if cap <= 1.:
+        return StableMean(polynomial, scaler, None, float(y.mean()),
+                          float('inf'), 1., X.shape[1])
+
+    def edf(alpha):
+        return float(1. + np.sum(squares/(squares + alpha)))
+
+    alpha = .001
+    if edf(alpha) > cap:
+        low, high = alpha, 1.
+        while edf(high) > cap:
+            high *= 2.
+            if not np.isfinite(high):
+                raise ValueError('Could not obtain a finite Ridge regularization')
+        for _ in range(80):
+            middle = (low + high)/2.
+            if edf(middle) > cap:
+                low = middle
+            else:
+                high = middle
+        alpha = high
+    ridge = Ridge(alpha=alpha, solver='svd')
+    ridge.fit(standardized, y)
+    fitted = StableMean(polynomial, scaler, ridge, float(ridge.intercept_),
+                        float(alpha), edf(alpha), X.shape[1])
+    fitted.predict(X)  # Validate the training predictions before scoring a randomization test.
+    return fitted
+
+
+def predict_moments(models, X):
+    """Return one fitted moment per column at the supplied covariates."""
+    prediction = np.column_stack([model.predict(X) for model in models])
+    if prediction.shape != (len(X), len(models)) or not np.isfinite(prediction).all():
+        raise ValueError('Moment predictions must be finite and aligned')
+    return prediction
+
+
+def _candidate_residual_trajectories(design: SADDesign) -> np.ndarray:
+    T = design.T
+    trajectories = np.zeros((T + 1, T, T))
+    for candidate in range(1, T + 2):
+        for time in range(1, T + 1):
+            for lag in range(time):
+                cohort = time - lag
+                trajectories[candidate - 1, time - 1, lag] = (
+                    (candidate == cohort) - design.pi[cohort]
+                )
+    return trajectories
+
+
+def _candidate_trajectory_fits(
+    design: SADDesign, tau: np.ndarray
 ) -> np.ndarray:
-    """Return E[Y | X] under the known randomized adoption design."""
-    mu0_true = np.asarray(mu0_true, dtype=float)
-    tau_true = np.asarray(tau_true, dtype=float)
-    if mu0_true.shape != tau_true.shape:
-        raise ValueError('mu0_true and tau_true must have the same shape')
-    T = design.T
-    mu = mu0_true.copy()
-    for u in range(1, T + 1):
-        for a in range(1, u + 1):
-            mu[:, u - 1] += float(design.pi[a]) * tau_true[:, u - a]
-    return mu
-
-def true_ss_mhat_dict(tau_true: np.ndarray, design: SADDesign) -> Dict[Tuple[int, int], np.ndarray]:
-    """Oracle conditional means for the sample-splitting second-stage regressions."""
-    tau_true = np.asarray(tau_true, dtype=float)
-    T = design.T
-    out: Dict[Tuple[int, int], np.ndarray] = {}
-    delta = np.zeros_like(tau_true, dtype=float)
-    for t in range(1, T + 1):
-        for a in range(1, t + 1):
-            delta[:, t - 1] += float(design.pi[a]) * tau_true[:, t - a]
-    for t in range(1, T + 1):
-        for k in range(t):
-            a = t - k
-            out[t, k] = float(design.pi[a]) * (tau_true[:, k] - delta[:, t - 1])
-    return out
-true_me_mhat_dict = true_ss_mhat_dict
-
-def true_rv_second_moments(
-    tau_true: np.ndarray,
-    design: SADDesign,
-    assumption: Union[str, int],
-) -> np.ndarray:
-    """Oracle b_t(x) = E[R_t^2 | X=x] for RV after oracle mean residualization."""
-    tau_true = np.asarray(tau_true, dtype=float)
-    T = design.T
-    diag_var = np.diag(error_covariance(T, assumption)).astype(float)
-    delta = np.zeros_like(tau_true, dtype=float)
-    second = np.zeros_like(tau_true, dtype=float)
-    for t in range(1, T + 1):
-        for a in range(1, t + 1):
-            w = float(design.pi[a])
-            lag = t - a
-            delta[:, t - 1] += w * tau_true[:, lag]
-            second[:, t - 1] += w * tau_true[:, lag] ** 2
-        second[:, t - 1] = diag_var[t - 1] + second[:, t - 1] - delta[:, t - 1] ** 2
-    return second
-
-def true_rc_offdiag_moments(
-    tau_true: np.ndarray,
-    design: SADDesign,
-    assumption: Union[str, int],
-) -> np.ndarray:
-    """Oracle m_{t,s}(x) = E[R_t R_s | X=x] for the off-diagonal RC moments."""
-    tau_true = np.asarray(tau_true, dtype=float)
-    T = design.T
-    N = tau_true.shape[0]
-    err_cov = error_covariance(T, assumption)
-    delta = np.zeros_like(tau_true, dtype=float)
-    for t in range(1, T + 1):
-        for a in range(1, t + 1):
-            delta[:, t - 1] += float(design.pi[a]) * tau_true[:, t - a]
-    pairs = [(t, s) for t in range(2, T + 1) for s in range(1, t)]
-    out = np.zeros((N, len(pairs)), dtype=float)
-    for j, (t, s) in enumerate(pairs):
-        cross = np.zeros(N, dtype=float)
-        for a in range(1, min(t, s) + 1):
-            cross += float(design.pi[a]) * tau_true[:, t - a] * tau_true[:, s - a]
-        out[:, j] = float(err_cov[t - 1, s - 1]) + cross - delta[:, t - 1] * delta[:, s - 1]
-    return out
-
-def poly_basis_transformer(degree: int=1):
-    from sklearn.preprocessing import PolynomialFeatures
-    return PolynomialFeatures(degree=degree, include_bias=True)
+    return np.einsum(
+        'atl,nl->nat', _candidate_residual_trajectories(design), tau
+    )
 
 
+def _least_squares_sign(inner_product: np.ndarray) -> np.ndarray:
+    """Choose the orientation closest to the residual trajectory, keeping +1 on ties."""
+    return np.where(inner_product >= 0, 1.0, -1.0)
 
-def resolve_unit_signs_from_residual_trajectory(
+
+def orient_cate_for_assignments(
     design: SADDesign,
     residuals: np.ndarray,
     tau_pm: np.ndarray,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Resolve the +/- orientation of an up-to-sign CATE estimate unit by unit.
+    assignments: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Orient unsigned CATEs conditional on observed or simulated assignments.
 
-    For each unit i and each candidate latent start time a in {1, ..., T+1},
-    this assignment-free stage builds
-
-        q_i(a)_t = sum_{l=0}^{t-1} (1{a=t-l} - pi_{t-l}) tau_pm_{i,l},
-
-    and chooses the sign s in {-1,+1} and candidate a that minimize
-    sum_t (R_{i,t} - s q_i(a)_t)^2.  The observed realized assignment A_i is
-    not used anywhere in this computation.
+    For each unit and assignment, this evaluates the two global orientations
+    of ``tau_pm`` in the manuscript's residual-trajectory squared loss.  A
+    zero inner product is resolved toward the stored representative (+1).
     """
-    R = np.asarray(residuals, dtype=float)
-    tau = np.asarray(tau_pm, dtype=float)
-    if R.ndim != 2:
-        raise ValueError('residuals must have shape (N, T)')
-    if tau.ndim != 2:
-        raise ValueError('tau_pm must have shape (N, T)')
-    if R.shape != tau.shape:
-        raise ValueError(f'residuals and tau_pm must have the same shape; got {R.shape} and {tau.shape}')
-    N, T = R.shape
-    if int(design.T) != T:
-        raise ValueError(f'design.T={design.T} is incompatible with arrays with T={T}')
-    pi = np.asarray(design.pi, dtype=float)
-    G = np.zeros((T + 1, T, T), dtype=float)
-    for a_idx, a in enumerate(range(1, T + 2)):
-        for t in range(1, T + 1):
-            for l in range(0, t):
-                cohort = t - l
-                G[a_idx, t - 1, l] = (1.0 if a == cohort else 0.0) - float(pi[cohort])
-    q = np.einsum('atl,nl->nat', G, tau)
-    score = np.einsum('nt,nat->na', R, q)
-    norm_R = np.sum(R ** 2, axis=1, keepdims=True)
-    norm_q = np.sum(q ** 2, axis=2)
-    losses = norm_R + norm_q - 2.0 * np.abs(score)
-    safe_losses = np.nan_to_num(losses, nan=np.inf, posinf=np.inf, neginf=np.inf)
-    best_idx = np.argmin(safe_losses, axis=1)
-    rows = np.arange(N)
-    best_score = score[rows, best_idx]
-    sign_hat = np.where(best_score >= 0.0, 1.0, -1.0).astype(float)
-    finite_best = np.isfinite(safe_losses[rows, best_idx])
-    sign_hat[~finite_best] = 1.0
-    best_assignment = best_idx.astype(int) + 1
-    best_loss = safe_losses[rows, best_idx]
-    return (sign_hat[:, None] * tau, sign_hat, best_assignment, best_loss)
+    residuals = np.asarray(residuals, dtype=float)
+    tau_pm = np.asarray(tau_pm, dtype=float)
+    assignments = np.asarray(assignments)
+    expected_shape = (design.N, design.T)
+    if residuals.shape != expected_shape or tau_pm.shape != expected_shape:
+        raise ValueError('residuals and tau_pm must have shape (N, T)')
+    if not np.isfinite(residuals).all() or not np.isfinite(tau_pm).all():
+        raise ValueError('residuals and tau_pm must be finite')
+    N = design.N
+    if assignments.ndim not in (1, 2) or assignments.shape[-1] != N:
+        raise ValueError('assignments must have shape (N,) or (B, N)')
+    if not np.isfinite(assignments).all():
+        raise ValueError('assignments must be finite')
+    integer_assignments = assignments.astype(int)
+    if not np.array_equal(assignments, integer_assignments):
+        raise ValueError('assignments must be integer-valued')
+    if np.any(
+        (integer_assignments < 1) | (integer_assignments > design.T + 1)
+    ):
+        raise ValueError('assignments must lie in {1, ..., T + 1}')
+
+    fitted = _candidate_trajectory_fits(design, tau_pm)
+    scores = np.einsum('nt,nat->na', residuals, fitted)
+    candidate_indices = integer_assignments - 1
+    if assignments.ndim == 1:
+        selected_scores = scores[np.arange(N), candidate_indices]
+    else:
+        selected_scores = scores[
+            np.arange(N)[None, :], candidate_indices
+        ]
+    signs = _least_squares_sign(selected_scores)
+    return signs[..., None] * tau_pm, signs
+
+
+def signed_path_scores(residual, signed_effect, design: SequenceDesign) -> np.ndarray:
+    """Unit-by-path LR scores for a common on-treatment effect over visits.
+
+    signed_effect may be a vector (SS predicts one effect per unit) or a
+    unit-by-path matrix (RT(CATE) chooses an orientation for each path).
+    """
+    tau = np.asarray(signed_effect)
+    if tau.ndim == 1:
+        tau = tau[:, None]
+    linear = 2 * tau * (residual @ design.paths.T)
+    quadratic = tau ** 2 * (design.paths @ (2 * design.p - 1))[None, :]
+    return (linear + quadratic) / design.paths.shape[1]
+
+
+def cate_path_scores(residual, magnitude, design: SequenceDesign) -> np.ndarray:
+    """Orient each unit's fitted magnitude for each candidate path and score it."""
+    magnitude = np.asarray(magnitude)[:, None]
+    inner_product = (residual @ (design.paths - design.p).T) * magnitude
+    signed_effect = _least_squares_sign(inner_product) * magnitude
+    return signed_path_scores(residual, signed_effect, design)
+
+
+def score_assignment_bank(table: np.ndarray, assignments: np.ndarray) -> np.ndarray:
+    """Select a path score per unit and average over units in each allocation."""
+    return table[np.arange(table.shape[0])[None, :], assignments].mean(axis=1)
+
+
+def randomization_pvalue(observed: float, permuted: np.ndarray, *, relative_tolerance: float = 1e-12) -> float:
+    """Plus-one upper-tail p-value, with zero tolerance for exact ties only."""
+    permuted = np.asarray(permuted, dtype=float)
+    if not np.isfinite(observed) or not np.all(np.isfinite(permuted)):
+        raise ValueError('Randomization scores must all be finite')
+    if permuted.ndim != 1 or len(permuted) == 0:
+        raise ValueError('Randomization bank must be a nonempty vector')
+    tolerance = relative_tolerance * max(1., abs(float(observed)))
+    return (1 + np.count_nonzero(permuted >= observed - tolerance)) / (len(permuted) + 1)
+
 
 @dataclass
 class LikelihoodScoreComponents:
-    T: int
+    design: SADDesign
     Y: np.ndarray
     tau_hat: np.ndarray
+    tau_pm_hat: np.ndarray | None
+    mu_hat: np.ndarray
     mu0_hat: np.ndarray
+    residuals: np.ndarray
+
+
+def untreated_mean_from_tau(
+    design: SADDesign,
+    mu_hat: np.ndarray,
+    tau_hat: np.ndarray,
+) -> np.ndarray:
+    """Construct the untreated mean for one or more signed CATE arrays."""
+    if tau_hat.shape[-2:] != mu_hat.shape:
+        raise ValueError('tau_hat must end with shape (N, T)')
+    mu0_hat = np.broadcast_to(mu_hat, tau_hat.shape).copy()
+    for time in range(1, design.T + 1):
+        mu0_hat[..., time - 1] -= np.sum(
+            design.pi[1: time + 1][::-1] * tau_hat[..., :time],
+            axis=-1,
+        )
+    return mu0_hat
+
+
+def _supplied_mean_predictions(mu_hat: np.ndarray, Y: np.ndarray) -> np.ndarray:
+    """Check explicit full-panel predictions without caching caller objects."""
+    predictions = np.asarray(mu_hat, dtype=float)
+    if predictions.shape != np.shape(Y):
+        raise ValueError('mu_hat must have the same shape as Y')
+    if not np.isfinite(predictions).all():
+        raise ValueError('mu_hat must contain only finite predictions')
+    return predictions
+
 
 def build_likelihood_score_components(
     design: SADDesign,
     X: np.ndarray,
     Y: np.ndarray,
-    mu_models: List,
+    mu_models: list,
     tau_hat: np.ndarray,
+    *,
+    tau_pm_hat: np.ndarray | None = None,
+    mu_hat: np.ndarray | None = None,
 ) -> LikelihoodScoreComponents:
-    mu_hat = predict_mu(mu_models, X)
-    mu0_hat = np.zeros_like(mu_hat)
-    for u in range(1, design.T + 1):
-        mu0_hat[:, u - 1] = mu_hat[:, u - 1] - np.sum(design.pi[1:u + 1][::-1] * tau_hat[:, :u], axis=1)
-    return LikelihoodScoreComponents(T=design.T, Y=Y, tau_hat=tau_hat, mu0_hat=mu0_hat)
-
-@dataclass
-class AIPWScoreComponents:
-    T: int
-    Y: np.ndarray
-    tau_hat: np.ndarray
-    mu0_hat: np.ndarray
-    pi: np.ndarray
-    pi_leq: np.ndarray
-
-def build_aipw_score_components(
-    design: SADDesign,
-    X: np.ndarray,
-    Y: np.ndarray,
-    mu_models: List,
-    tau_hat: np.ndarray,
-) -> AIPWScoreComponents:
-    comps = build_likelihood_score_components(design, X, Y, mu_models, tau_hat)
-    return AIPWScoreComponents(
-        T=design.T,
-        Y=np.asarray(Y, dtype=float),
-        tau_hat=np.asarray(tau_hat, dtype=float),
-        mu0_hat=np.asarray(comps.mu0_hat, dtype=float),
-        pi=np.asarray(design.pi, dtype=float),
-        pi_leq=np.asarray(design.pi_leq, dtype=float),
+    """Build scores, optionally using caller-supplied full-panel mean predictions."""
+    mu_hat = (
+        predict_mu(mu_models, X)
+        if mu_hat is None
+        else _supplied_mean_predictions(mu_hat, Y)
+    )
+    tau_hat = np.asarray(tau_hat, dtype=float)
+    if tau_hat.shape != mu_hat.shape:
+        raise ValueError('tau_hat must have shape (N, T)')
+    if tau_pm_hat is not None:
+        tau_pm_hat = np.asarray(tau_pm_hat, dtype=float)
+        if tau_pm_hat.shape != mu_hat.shape:
+            raise ValueError('tau_pm_hat must have shape (N, T)')
+    mu0_hat = untreated_mean_from_tau(design, mu_hat, tau_hat)
+    return LikelihoodScoreComponents(
+        design=design,
+        Y=Y,
+        tau_hat=tau_hat,
+        tau_pm_hat=tau_pm_hat,
+        mu_hat=mu_hat,
+        mu0_hat=mu0_hat,
+        residuals=Y - mu_hat,
     )
 
-def _subset(arr: np.ndarray, subset: Optional[np.ndarray]) -> np.ndarray:
-    return arr if subset is None else arr[subset]
 
-def _score_terms(
-    comps: LikelihoodScoreComponents,
-    u: int,
-    l: int,
-    subset: Optional[np.ndarray],
+def _permutation_likelihood_score_inputs(
+    permutations: np.ndarray,
+    components: LikelihoodScoreComponents,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Construct assignment-oriented CATEs and untreated means."""
+    if components.tau_pm_hat is None:
+        return None
+    tau_hat = orient_cate_for_assignments(
+        components.design,
+        components.residuals,
+        components.tau_pm_hat,
+        permutations,
+    )[0]
+    mu0_hat = untreated_mean_from_tau(
+        components.design,
+        components.mu_hat,
+        tau_hat,
+    )
+    return tau_hat, mu0_hat
+
+
+def _subset(array: np.ndarray, subset) -> np.ndarray:
+    return array if subset is None else array[subset]
+
+
+def likelihood_score_terms(
+    components: LikelihoodScoreComponents,
+    time: int,
+    lag: int,
+    subset=None,
 ) -> np.ndarray:
-    idx = slice(None) if subset is None else subset
-    return comps.tau_hat[idx, l] * (comps.Y[idx, u - 1] - comps.mu0_hat[idx, u - 1]) - 0.5 * comps.tau_hat[idx, l] ** 2
+    tau = _subset(components.tau_hat, subset)[:, lag]
+    residual = (
+        _subset(components.Y, subset)[:, time - 1]
+        - _subset(components.mu0_hat, subset)[:, time - 1]
+    )
+    return 2 * tau * residual - tau ** 2
+
 
 def likelihood_score_stat_tl_from_A(
-    A: np.ndarray,
-    comps: LikelihoodScoreComponents,
+    assignments: np.ndarray,
+    components: LikelihoodScoreComponents,
     t: int,
     l: int,
-    subset: Optional[np.ndarray]=None,
+    subset=None,
 ) -> float:
-    if not 1 <= t <= comps.T - l:
-        raise ValueError('t must satisfy 1 <= t <= T-l')
-    A_sub = _subset(A, subset)
-    return float(np.sum((A_sub == t) * _score_terms(comps, t + l, l, subset)))
+    return float(
+        np.mean(
+            (_subset(assignments, subset) == t)
+            * likelihood_score_terms(components, t + l, l, subset)
+        )
+    )
 
-def likelihood_score_stats_tl_from_perms(
-    A_perms: np.ndarray,
-    comps: LikelihoodScoreComponents,
+
+def _likelihood_score_stats_tl_from_perms(
+    permutations: np.ndarray,
+    components: LikelihoodScoreComponents,
     t: int,
     l: int,
-    subset: Optional[np.ndarray]=None,
+    subset,
+    permutation_inputs: tuple[np.ndarray, np.ndarray] | None,
 ) -> np.ndarray:
-    if not 1 <= t <= comps.T - l:
-        raise ValueError('t must satisfy 1 <= t <= T-l')
-    A_sub = A_perms if subset is None else A_perms[:, subset]
-    return ((A_sub == t).astype(float) @ _score_terms(comps, t + l, l, subset)).astype(float)
+    assignments = permutations if subset is None else permutations[:, subset]
+    if permutation_inputs is None:
+        return (
+            (assignments == t).astype(float)
+            @ likelihood_score_terms(components, t + l, l, subset)
+        ) / assignments.shape[1]
 
-def likelihood_score_stat_lag_from_A(
-    A: np.ndarray,
-    comps: LikelihoodScoreComponents,
-    l: int,
-    subset: Optional[np.ndarray]=None,
-) -> float:
-    if not 0 <= l <= comps.T - 1:
-        raise ValueError('l must satisfy 0 <= l <= T-1')
-    return float(np.mean([likelihood_score_stat_tl_from_A(A, comps, t=t, l=l, subset=subset) for t in range(1, comps.T - l + 1)]))
+    tau, mu0_hat = permutation_inputs
+    if subset is not None:
+        tau = tau[:, subset]
+        mu0_hat = mu0_hat[:, subset]
+    tau_l = tau[..., l]
+    residual = (
+        _subset(components.Y, subset)[None, :, t + l - 1]
+        - mu0_hat[..., t + l - 1]
+    )
+    score_terms = 2 * tau_l * residual - tau_l ** 2
+    return ((assignments == t).astype(float) * score_terms).mean(axis=1)
 
-def likelihood_score_stats_lag_from_perms(
-    A_perms: np.ndarray,
-    comps: LikelihoodScoreComponents,
-    l: int,
-    subset: Optional[np.ndarray]=None,
-) -> np.ndarray:
-    if not 0 <= l <= comps.T - 1:
-        raise ValueError('l must satisfy 0 <= l <= T-1')
-    stats = sum((likelihood_score_stats_tl_from_perms(A_perms, comps, t=t, l=l, subset=subset) for t in range(1, comps.T - l + 1)))
-    return (stats / (comps.T - l)).astype(float)
+
+def _equal_lag_average(periods, contrast):
+    """Average cohorts within each lag, then give every lag equal weight."""
+    by_lag = [
+        np.mean([contrast(t, lag) for t in range(1, periods - lag + 1)], axis=0)
+        for lag in range(periods)
+    ]
+    return np.mean(by_lag, axis=0)
+
 
 def likelihood_score_stat_global_from_A(
-    A: np.ndarray,
-    comps: LikelihoodScoreComponents,
-    subset: Optional[np.ndarray]=None,
+    assignments: np.ndarray,
+    components: LikelihoodScoreComponents,
+    subset=None,
 ) -> float:
-    return float(np.mean([likelihood_score_stat_lag_from_A(A, comps, l=l, subset=subset) for l in range(comps.T)]))
+    return float(_equal_lag_average(
+        components.design.T,
+        lambda t, lag: likelihood_score_stat_tl_from_A(assignments, components, t, lag, subset),
+    ))
+
 
 def likelihood_score_stats_global_from_perms(
-    A_perms: np.ndarray,
-    comps: LikelihoodScoreComponents,
-    subset: Optional[np.ndarray]=None,
+    permutations: np.ndarray,
+    components: LikelihoodScoreComponents,
+    subset=None,
 ) -> np.ndarray:
-    return (sum((likelihood_score_stats_lag_from_perms(A_perms, comps, l=l, subset=subset) for l in range(comps.T))) / comps.T).astype(float)
+    permutation_inputs = _permutation_likelihood_score_inputs(permutations, components)
+    return _equal_lag_average(
+        components.design.T,
+        lambda t, lag: _likelihood_score_stats_tl_from_perms(
+            permutations, components, t, lag, subset, permutation_inputs,
+        ),
+    )
 
-def aipw_score_stat_tl_from_A(
-    A: np.ndarray,
-    comps: AIPWScoreComponents,
-    t: int,
-    l: int,
-    subset: Optional[np.ndarray]=None,
-) -> float:
-    if not 1 <= t <= comps.T - l:
-        raise ValueError('t must satisfy 1 <= t <= T-l')
-    A_sub = _subset(np.asarray(A, dtype=int), subset)
-    Y_sub = _subset(np.asarray(comps.Y, dtype=float), subset)
-    tau = _subset(np.asarray(comps.tau_hat, dtype=float), subset)[:, l]
-    mu0 = _subset(np.asarray(comps.mu0_hat, dtype=float), subset)[:, t + l - 1]
-    if tau.size == 0:
-        return 0.0
-    out = tau.copy()
-    if comps.pi[t] > 0.0:
-        out += (A_sub == t).astype(float) * ((Y_sub[:, t + l - 1] - (mu0 + tau)) / comps.pi[t])
-    denom = 1.0 - comps.pi_leq[t + l]
-    if denom > 0.0:
-        out -= (A_sub > t + l).astype(float) * ((Y_sub[:, t + l - 1] - mu0) / denom)
-    return float(np.mean(out))
-
-def aipw_score_stats_tl_from_perms(
-    A_perms: np.ndarray,
-    comps: AIPWScoreComponents,
-    t: int,
-    l: int,
-    subset: Optional[np.ndarray]=None,
-) -> np.ndarray:
-    if not 1 <= t <= comps.T - l:
-        raise ValueError('t must satisfy 1 <= t <= T-l')
-    A_sub = np.asarray(A_perms, dtype=int) if subset is None else np.asarray(A_perms, dtype=int)[:, subset]
-    Y_sub = _subset(np.asarray(comps.Y, dtype=float), subset)
-    tau = _subset(np.asarray(comps.tau_hat, dtype=float), subset)[:, l]
-    mu0 = _subset(np.asarray(comps.mu0_hat, dtype=float), subset)[:, t + l - 1]
-    if tau.size == 0:
-        return np.zeros(A_sub.shape[0], dtype=float)
-    out = np.full(A_sub.shape[0], float(np.mean(tau)), dtype=float)
-    if comps.pi[t] > 0.0:
-        out += (A_sub == t).astype(float) @ (Y_sub[:, t + l - 1] - (mu0 + tau)) / (comps.pi[t] * tau.size)
-    denom = 1.0 - comps.pi_leq[t + l]
-    if denom > 0.0:
-        out -= (A_sub > t + l).astype(float) @ (Y_sub[:, t + l - 1] - mu0) / (denom * tau.size)
-    return out
-
-def aipw_score_stat_lag_from_A(
-    A: np.ndarray,
-    comps: AIPWScoreComponents,
-    l: int,
-    subset: Optional[np.ndarray]=None,
-) -> float:
-    if not 0 <= l <= comps.T - 1:
-        raise ValueError('l must satisfy 0 <= l <= T-1')
-    return float(np.mean([aipw_score_stat_tl_from_A(A, comps, t=t, l=l, subset=subset) for t in range(1, comps.T - l + 1)]))
-
-def aipw_score_stats_lag_from_perms(
-    A_perms: np.ndarray,
-    comps: AIPWScoreComponents,
-    l: int,
-    subset: Optional[np.ndarray]=None,
-) -> np.ndarray:
-    if not 0 <= l <= comps.T - 1:
-        raise ValueError('l must satisfy 0 <= l <= T-1')
-    stats = sum((aipw_score_stats_tl_from_perms(A_perms, comps, t=t, l=l, subset=subset) for t in range(1, comps.T - l + 1)))
-    return (stats / (comps.T - l)).astype(float)
-
-def aipw_score_stat_global_from_A(
-    A: np.ndarray,
-    comps: AIPWScoreComponents,
-    subset: Optional[np.ndarray]=None,
-) -> float:
-    return float(np.mean([aipw_score_stat_lag_from_A(A, comps, l=l, subset=subset) for l in range(comps.T)]))
-
-def aipw_score_stats_global_from_perms(
-    A_perms: np.ndarray,
-    comps: AIPWScoreComponents,
-    subset: Optional[np.ndarray]=None,
-) -> np.ndarray:
-    return (sum((aipw_score_stats_lag_from_perms(A_perms, comps, l=l, subset=subset) for l in range(comps.T))) / comps.T).astype(float)
 
 def dm_stat_tl_from_A(
-    A: np.ndarray,
+    assignments: np.ndarray,
     Y: np.ndarray,
     t: int,
     l: int,
-    subset: Optional[np.ndarray]=None,
+    subset=None,
 ) -> float:
-    u = t + l
-    A_sub, Y_sub = (_subset(A, subset), _subset(Y, subset))
-    treated, ctrl = (A_sub == t, A_sub > u)
-    if treated.sum() == 0 or ctrl.sum() == 0:
+    time = t + l
+    assignments, Y = _subset(assignments, subset), _subset(Y, subset)
+    treated, control = assignments == t, assignments > time
+    if not treated.any() or not control.any():
         return 0.0
-    return float(Y_sub[treated, u - 1].mean() - Y_sub[ctrl, u - 1].mean())
+    return float(
+        Y[treated, time - 1].mean() - Y[control, time - 1].mean()
+    )
+
 
 def dm_stats_tl_from_perms(
-    A_perms: np.ndarray,
+    permutations: np.ndarray,
     Y: np.ndarray,
     t: int,
     l: int,
-    subset: Optional[np.ndarray]=None,
+    subset=None,
 ) -> np.ndarray:
-    u = t + l
-    A_sub = A_perms if subset is None else A_perms[:, subset]
-    Y_u = Y[:, u - 1] if subset is None else Y[subset, u - 1]
-    treated = (A_sub == t).astype(float)
-    ctrl = (A_sub > u).astype(float)
-    sum_t, sum_c = (treated @ Y_u, ctrl @ Y_u)
-    n_t, n_c = (treated.sum(axis=1), ctrl.sum(axis=1))
-    mean_t = np.divide(sum_t, n_t, out=np.zeros_like(sum_t), where=n_t > 0)
-    mean_c = np.divide(sum_c, n_c, out=np.zeros_like(sum_c), where=n_c > 0)
-    return (mean_t - mean_c).astype(float)
+    time = t + l
+    assignments = permutations if subset is None else permutations[:, subset]
+    outcome = Y[:, time - 1] if subset is None else Y[subset, time - 1]
+    treated = (assignments == t).astype(float)
+    control = (assignments > time).astype(float)
+    n_treated = treated.sum(axis=1)
+    n_control = control.sum(axis=1)
+    supported = (n_treated > 0) & (n_control > 0)
+    treated_mean = np.divide(
+        treated @ outcome,
+        n_treated,
+        out=np.zeros(permutations.shape[0]),
+        where=supported,
+    )
+    control_mean = np.divide(
+        control @ outcome,
+        n_control,
+        out=np.zeros(permutations.shape[0]),
+        where=supported,
+    )
+    return treated_mean - control_mean
+
 
 def dm_stat_global_from_A(
-    A: np.ndarray,
+    assignments: np.ndarray,
     Y: np.ndarray,
     T: int,
-    subset: Optional[np.ndarray]=None,
+    subset=None,
 ) -> float:
-    return float(np.mean([dm_stat_tl_from_A(A, Y, t=t, l=l, subset=subset) for l in range(T) for t in range(1, T - l + 1)]))
+    """Average equally over lags and, within each lag, over its cohorts."""
+    return float(_equal_lag_average(
+        T, lambda t, lag: dm_stat_tl_from_A(assignments, Y, t, lag, subset),
+    ))
+
 
 def dm_stats_global_from_perms(
-    A_perms: np.ndarray,
-    Y: np.ndarray,
-    T: int,
-    subset: Optional[np.ndarray]=None,
+    permutations: np.ndarray, Y: np.ndarray, T: int, subset=None,
 ) -> np.ndarray:
-    n = sum((T - l for l in range(T)))
-    return (sum((dm_stats_tl_from_perms(A_perms, Y, t=t, l=l, subset=subset) for l in range(T) for t in range(1, T - l + 1))) / n).astype(float)
+    """Apply the equal-lag statistic to each draw, scoring empty arms as zero."""
+    assignments = permutations if subset is None else permutations[:, subset]
+    outcomes = Y if subset is None else Y[subset]
+    return _equal_lag_average(
+        T, lambda t, lag: dm_stats_tl_from_perms(assignments, outcomes, t, lag),
+    )
 
-def build_true_oracle_score_components(
-    design: SADDesign,
+
+# ---------------------------------------------------------------------------
+# Baseline randomization-test wrappers
+# ---------------------------------------------------------------------------
+
+def dm_observed_global(
+    A: np.ndarray, Y: np.ndarray, design: SADDesign, subset=None
+) -> float:
+    return dm_stat_global_from_A(A, Y, design.T, subset)
+
+
+@dataclass
+class CAResult:
+    """Covariate-adjusted outcome residuals."""
+
+    Y_adj: np.ndarray
+
+
+def fit_ca(
+    X: np.ndarray,
     Y: np.ndarray,
-    mu0_true: np.ndarray,
-    tau_true: np.ndarray,
-) -> LikelihoodScoreComponents:
-    return LikelihoodScoreComponents(T=design.T, Y=Y, tau_hat=tau_true, mu0_hat=mu0_true)
+    *,
+    option: str,
+    mu_hat: np.ndarray | None = None,
+) -> CAResult:
+    """Fit adjustment means unless matching full-panel predictions are supplied."""
+    if mu_hat is None:
+        models = fit_mu_models(X, Y, option=option)
+        mu_hat = predict_mu(models, X)
+    else:
+        mu_hat = _supplied_mean_predictions(mu_hat, Y)
+    return CAResult(Y - mu_hat)
 
-def right_tailed_pvalue(stat_obs: float, stats_perm: np.ndarray) -> float:
-    return float((1.0 + np.sum(stats_perm >= stat_obs)) / (len(stats_perm) + 1.0))
-true_rcd_second_moments = true_rv_second_moments
-true_rco_offdiag_moments = true_rc_offdiag_moments
+
+def ca_observed_global(
+    A: np.ndarray,
+    Y: np.ndarray,
+    design: SADDesign,
+    subset=None,
+) -> float:
+    return dm_stat_global_from_A(A, Y, design.T, subset)
+
+
+@dataclass
+class SSSplit:
+    test_idx: np.ndarray
+    comps: LikelihoodScoreComponents
+
+
+def fit_ss_moment_models(X, residuals, assignments, design, *, seed, option='nonparametric',
+                         degree=1, gbrt_params=None):
+    """Fit the signed first moments using only the estimation sample."""
+    for t in range(1, design.T + 1):
+        for lag in range(t):
+            cohort = t - lag
+            target = residuals[:, t - 1] * ((assignments == cohort) - design.pi[cohort])
+            if not np.isfinite(target).all():
+                raise ValueError('Training moments must be finite')
+            model = make_regressor(
+                degree=degree, option=option,
+                random_state=None if seed is None else seed + 1000 * t + lag,
+                gbrt_params=gbrt_params,
+            )
+            yield (t, lag), model.fit(X, target)
+
+
+def later_cohort_shares(design):
+    """Compute not-yet-treated shares from integer cohort counts."""
+    remaining = np.cumsum(np.asarray(design.counts_by_time)[::-1])[::-1]
+    return remaining / design.N
+
+
+def signed_cate_from_moments(moments, design, later_shares, *, unsupported=0.):
+    """Invert the first-moment equations and average over supported times."""
+    probabilities = design.pi
+    tau = np.full((len(moments[1, 0]), design.T), unsupported)
+    for lag in range(design.T):
+        estimates = []
+        for t in range(lag + 1, design.T + 1):
+            cohort = t - lag
+            if later_shares[t] > 0 and probabilities[cohort] > 0:
+                correction = sum(moments[t, j] for j in range(t)) / later_shares[t]
+                estimates.append(moments[t, lag] / probabilities[cohort] + correction)
+        if estimates:
+            tau[:, lag] = np.mean(estimates, axis=0)
+    return tau
+
+
+@dataclass
+class SSMomentFit:
+    design: SADDesign
+    models: dict
+    later_shares: np.ndarray
+    supported_lags: np.ndarray
+    n_features: int
+
+    def predict(self, X):
+        X = feature_matrix(X, n_features=self.n_features)
+        if len(X) == 0:
+            return np.empty((0, self.design.T))
+        predictions = predict_moments(list(self.models.values()), X)
+        moments = {key: predictions[:, j] for j, key in enumerate(self.models)}
+        tau = signed_cate_from_moments(moments, self.design, self.later_shares, unsupported=np.nan)
+        if not np.isfinite(tau[:, self.supported_lags]).all():
+            raise ValueError('Supported SS predictions must be finite')
+        return tau
+
+
+def fit_conditional_ss(X, residuals, assignments, design, *, seed, gbrt_params):
+    """Fit the sample-splitting baseline for a focal comparison."""
+    models = dict(fit_ss_moment_models(X, residuals, assignments, design, seed=seed, gbrt_params=gbrt_params))
+    later_shares = later_cohort_shares(design)
+    supported = np.zeros(design.T, dtype=bool)
+    for t, lag in models:
+        if design.counts_by_time[t - lag - 1] > 0 and later_shares[t] > 0:
+            supported[lag] = True
+    return SSMomentFit(design, models, later_shares, supported, X.shape[1])
+
+
+def ss_fit_tau(
+    X: np.ndarray,
+    Y: np.ndarray,
+    A: np.ndarray,
+    design: SADDesign,
+    estimation_idx: np.ndarray,
+    mu_models: list,
+    *,
+    option: str,
+    basis_degree: int,
+    random_state: int | None,
+    gbrt_params: dict | None = None,
+) -> np.ndarray:
+    x_train = X[estimation_idx]
+    residuals = Y[estimation_idx] - predict_mu(mu_models, x_train)
+    models = fit_ss_moment_models(
+        x_train, residuals, A[estimation_idx], design,
+        seed=random_state, option=option, degree=basis_degree, gbrt_params=gbrt_params,
+    )
+    moments = {key: model.predict(X) for key, model in models}
+    return signed_cate_from_moments(moments, design, 1 - design.pi_leq)
+
+
+def fit_ss_split(
+    X: np.ndarray,
+    Y: np.ndarray,
+    A: np.ndarray,
+    design: SADDesign,
+    *,
+    option: str,
+    split_seed: int,
+    basis_degree: int = 1,
+    mu_models: list | None = None,
+    mu_hat: np.ndarray | None = None,
+    gbrt_params: dict | None = None,
+) -> SSSplit:
+    """Fit one split, optionally reusing matched assignment-free mean models.
+
+    Supplied ``mu_hat`` contains full-panel predictions from those models and
+    only replaces the full-panel score prediction. The treatment-moment fit
+    retains prediction on its estimation subset, including learner-specific
+    training-prediction behavior. Missing models are fitted as before.
+    """
+    if mu_hat is not None:
+        mu_hat = _supplied_mean_predictions(mu_hat, Y)
+    rng = np.random.default_rng(split_seed)
+    estimation_idx, test_idx = np.split(
+        rng.permutation(X.shape[0]), [X.shape[0] // 2]
+    )
+    if mu_models is None:
+        mu_models = fit_mu_models(X, Y, option=option, gbrt_params=gbrt_params)
+    tau = ss_fit_tau(
+        X,
+        Y,
+        A,
+        design,
+        estimation_idx,
+        mu_models,
+        option=option,
+        basis_degree=basis_degree,
+        random_state=split_seed,
+        gbrt_params=gbrt_params,
+    )
+    components = build_likelihood_score_components(
+        design,
+        X,
+        Y,
+        mu_models,
+        tau,
+        mu_hat=mu_hat,
+    )
+    return SSSplit(test_idx, components)
+
+
+def _heldout_indices(split: SSSplit, subgroup):
+    if subgroup is None:
+        return split.test_idx
+    return np.intersect1d(split.test_idx, subgroup)
+
+
+def ss_permutations(split: SSSplit, assignments, rng, n_permutations, subgroup=None):
+    """Shuffle assignments only within the held-out units eligible for this test."""
+    indices = _heldout_indices(split, subgroup)
+    return permute_assignments(assignments, indices, rng, n_permutations)
+
+
+def ss_global_statistic(split: SSSplit, assignments, subgroup=None):
+    """Score the observed allocation or a bank of shuffles on the held-out units."""
+    indices = _heldout_indices(split, subgroup)
+    if assignments.ndim == 1:
+        return likelihood_score_stat_global_from_A(assignments, split.comps, indices)
+    return likelihood_score_stats_global_from_perms(assignments, split.comps, indices)
