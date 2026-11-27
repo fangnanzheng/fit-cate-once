@@ -8,12 +8,12 @@ There are four experiments in our paper, see the table below.
 
 Except for the consistency and warm-start experiment, we compare four randomization tests (RTs): RT(CATE) uses our proposed CATE estimator, RT(CA) uses covariate adjustment, RT(DM) uses a difference in means, and RT(SS) uses sample splitting.
 
-| Experiment | What it measures | In the paper |
-| --- | --- | --- |
-| Size and power under staggered adoption | Type I error and power of the four tests when treatment effects are constant across lags or vary with lag | Figures 1 and 2 |
-| Consistency and warm-start | How estimation error changes with sample size and whether the unsigned estimate helps recover signed effects when few assignments are available | Figures 3 and 5 |
-| Chicago procedural-justice training program | How the four tests compare across officer subgroups and training cohorts | Tables 1 and 2 |
-| Size and power in additional designs | Type I error and power in parallel-group, two-period crossover, and repeated crossover trials | Figure 4 |
+| Experiment | In the paper |
+| --- | --- |
+| Size and power under staggered adoption | Figures 1 and 2 |
+| Consistency and warm-start | Figures 3 and 5 |
+| Chicago procedural-justice training program | Tables 1 and 2 |
+| Size and power in additional designs | Figure 4 |
 
 ## 2. Repository layout
 
