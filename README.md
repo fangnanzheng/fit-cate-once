@@ -1,12 +1,10 @@
 # Fit CATE Once: Model-Assisted Randomization Tests Without Sample Splitting
 
-Hi! This is the repository for replicating the experiments in our paper -- [Fit CATE Once: Model-Assisted Randomization Tests Without Sample Splitting](https://arxiv.org/abs/2605.09116). We propose to estimate an unsigned version of the conditional average treatment effect (CATE) from the covariance structure of residualized outcomes in panel experiments, while leaving the realized assignments for randomization inference.
+This is the repository for replicating the experiments in our paper -- [Fit CATE Once: Model-Assisted Randomization Tests Without Sample Splitting](https://arxiv.org/abs/2605.09116). We propose to estimate an unsigned version of the conditional average treatment effect (CATE) from the covariance structure of residualized outcomes in panel experiments, while leaving the realized assignments for randomization inference. We found that this estimator yields powerful randomization tests.
 
 ## 1. Overview
 
-There are four experiments in our paper, see the table below.
-
-Except for the consistency and warm-start experiment, we compare four randomization tests (RTs): RT(CATE) uses our proposed CATE estimator, RT(CA) uses covariate adjustment, RT(DM) uses a difference in means, and RT(SS) uses sample splitting.
+There are four experiments in our paper, outlined in the table below.
 
 | Experiment | In the paper |
 | --- | --- |
@@ -14,6 +12,8 @@ Except for the consistency and warm-start experiment, we compare four randomizat
 | Consistency and warm-start | Figures 3 and 5 |
 | Chicago procedural-justice training program | Tables 1 and 2 |
 | Size and power in additional designs | Figure 4 |
+
+Except for the consistency and warm-start experiment, we compare four randomization tests (RTs): RT(CATE) uses our proposed CATE estimator, RT(CA) uses covariate adjustment, RT(DM) uses a difference in means, and RT(SS) uses sample splitting.
 
 ## 2. Repository layout
 
@@ -62,7 +62,7 @@ python -c "import fit_cate, helpers, plot_figures"
 
 ### 3.3. (Optional) Download the Chicago data
 
-Our real-data experiment requires the Chicago procedural-justice training program dataset to be placed under `data/`, which we do not redistribute in this repository. Here are the steps to download the datasets:
+Our real-data experiment requires the Chicago procedural-justice training program dataset to be placed under `data/`, which we do not redistribute in this repository. If you would like to replicate our real-data experiment, here are the steps to download the datasets:
 
 
 1. **Officer panel.** Save `pj_officer_level_balanced.rda` directly in `data/`. This file from the `staggered` R package contains the monthly outcomes from January 2011 through December 2016 and the exact training dates. [[Link]](https://raw.githubusercontent.com/jonathandroth/staggered/921f265848a13ae169a4208fc05c0bcf524b9806/data/pj_officer_level_balanced.rda)
@@ -176,7 +176,7 @@ python plot_figures.py
 
 This command reads the CSVs in `results/` and writes 22 PDF panels to `figures/`. If you used a different results directory, run `python plot_figures.py --results-dir my_results --output my_figures`.
 
-| PDF filename prefixes in `figures/` | Corresponding display in the revised manuscript |
+| PDF filename prefixes in `figures/` | Corresponding display in the paper |
 | --- | --- |
 | `fig1_` through `fig3_` | Figure 1, lag-invariant effects |
 | `fig4_` through `fig7_` | Figure 2, lag-varying effects |
@@ -187,7 +187,7 @@ This command reads the CSVs in `results/` and writes 22 PDF panels to `figures/`
 
 ## 6. Citation
 
-Thank you for your interest in our method! If you use it or find it helpful, kindly cite our paper :)
+If you use our method or find it helpful, kindly cite our paper:
 
 ```bibtex
 @misc{zheng2026fitcateoncemodelassisted,
